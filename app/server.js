@@ -89,7 +89,7 @@ if (!process.env.ANKU_TOKEN) {
 }
 
 const PORT = Number(process.env.PORT || 3100);
-const HOST = '127.0.0.1'; // loopback only — never expose to the internet
+const HOST = process.env.HOST || '127.0.0.1'; // loopback by default. Set HOST=0.0.0.0 ONLY inside a private container network (Fly.io private network / Northflank internal service) — never on a bare VM.
 const app = express();
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -938,7 +938,7 @@ if (process.env.TELEGRAM_ENABLED !== 'no') {
 }
 
 const server = app.listen(PORT, HOST, () => {
-  console.log(`[personal-ai] listening on http://${HOST}:${PORT} (loopback only)`);
+  console.log(`[personal-ai] listening on http://${HOST}:${PORT}${HOST === '127.0.0.1' ? ' (loopback only)' : ' (HOST override — private container network only)'}`);
   console.log(`[personal-ai] workspace: ${tools.WORKSPACE}`);
 });
 // H-15: a bind failure (port already in use) used to surface as an

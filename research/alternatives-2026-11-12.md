@@ -170,7 +170,7 @@ Free-tier numbers below are **per-provider docs as read Oct 2026 by the cited gu
 
 ### 2.8 Cloud $0 hosts — Oracle #1, Northflank #2, Koyeb dead
 
-- **Oracle Always Free: keep as v2 target.** 2 OCPU / 12 GB ARM (halved Jun 15, 2026, enforced Aug 18, 2026), 200 GB storage, 10 TB egress, 2 AMD micro VMs, home region permanent, Mumbai (ap-south-1) if capacity allows. Idle reclaim: CPU + network + memory all <20% (95th percentile) over 7 days → reclaim; accounts idle 30+ days may be suspended; A1 often out of stock. Mitigation is already in the plan: scheduled jobs keep it non-idle, log in regularly, keep a laptop restore copy.
+- **Oracle Always Free: keep as v2 target.** 2 OCPU / 12 GB ARM (halved Jun 15, 2026, enforced Aug 18, 2026), 200 GB storage, 10 TB egress, 2 AMD micro VMs, home region permanent, Mumbai (ap-mumbai-1) if capacity allows. Idle reclaim: CPU + network + memory all <20% (95th percentile) over 7 days → reclaim; accounts idle 30+ days may be suspended; A1 often out of stock. Mitigation is already in the plan: scheduled jobs keep it non-idle, log in regularly, keep a laptop restore copy.
 - **Northflank Sandbox: adopt as the backup test.** 2 services + 1 DB + 2 cron jobs, always-on ("no sleeping"), up to $20/mo resources; smallest paid $2.70/mo. Build minutes/storage allowance not published — verify at signup. Koyeb's free tier closed Feb 2026 (Mistral acquisition) — **remove Koyeb from the plan**.
 - **Render Free:** sleeps after 15 min idle, ~1 min cold start; free Postgres **expires 30 days after creation** (14-day grace, then deleted with data). Demo only.
 - **Fly.io:** no free tier for new orgs; trial 2 Machine-hours or 7 days; smallest Machine ~$2.02–2.19/mo — cheapest paid floor, needs Ankush's approval.
