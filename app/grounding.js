@@ -28,6 +28,14 @@ function clamp01(v) {
   return Math.min(1, Math.max(0, v));
 }
 
+// F-1: minimum score for a DOM-geometry match to ground. Score ladder:
+// 100 exact name, 90/85/80 quoted-or-all-words, 75 name substring,
+// 70 role+name word, 65 selector id / single distinctive word, 40 role-only.
+// Role-only (40) shares nothing with the target but its role — grounding
+// it clicks the wrong element. The floor sits between 40 and 60, so every
+// name-based match still grounds and role-only refuses with cannot_see.
+const MIN_GROUND_SCORE = 50;
+
 // Score one snapshot entry against a task. Returns -1 for no match.
 function scoreEntry(entry, taskLower) {
   if (!entry || typeof entry !== 'object') return -1;
@@ -82,6 +90,7 @@ function groundFromSnapshot(task, entries, viewport) {
     if (score > bestScore) { bestScore = score; best = entry; }
   }
   if (!best || bestScore < 0) throw new Error(`cannot_see: no element matches "${task.slice(0, 120)}"`);
+  if (bestScore < MIN_GROUND_SCORE) throw new Error(`cannot_see: best match scored ${bestScore} (< ${MIN_GROUND_SCORE}) for "${task.slice(0, 120)}" — role-only matches do not ground`);
   const vp = viewport || { width: 1280, height: 800 };
   let x; let y;
   if (best.centerNorm && typeof best.centerNorm.x === 'number' && typeof best.centerNorm.y === 'number') {
@@ -136,4 +145,4 @@ async function groundWithFallback(task, imageBase64, opts = {}) {
   }
 }
 
-module.exports = { groundFromSnapshot, groundWithFallback, scoreEntry };
+module.exports = { groundFromSnapshot, groundWithFallback, scoreEntry, MIN_GROUND_SCORE };

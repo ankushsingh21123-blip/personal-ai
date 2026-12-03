@@ -80,6 +80,16 @@ test('computer-use-v2: groundFromSnapshot refuses to guess — unknown target is
   assert.throws(() => grounding.groundFromSnapshot("click 'Press me'", noGeo), /no geometry/);
 });
 
+test('computer-use-v2: F-1 — role-only match (score 40) refuses instead of grounding', () => {
+  // 'click the button' matches every button's role but no name: must refuse.
+  assert.equal(grounding.scoreEntry(ENTRIES[0], 'click the button'), 40);
+  assert.throws(() => grounding.groundFromSnapshot('click the button', ENTRIES), /cannot_see: best match scored 40/);
+  // Control: role + a name word still grounds (score 65, above the floor of 50).
+  const g = grounding.groundFromSnapshot('click the submit button', ENTRIES, { width: 1280, height: 800 });
+  assert.equal(g.matched.selector, '#submitBtn');
+  assert.ok(g.matched.score >= grounding.MIN_GROUND_SCORE);
+});
+
 test('computer-use-v2: groundWithFallback prefers the provider when one answers, labels it', async () => {
   const realFetch = global.fetch;
   const savedKey = process.env.GEMINI_API_KEY;
