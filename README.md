@@ -9,7 +9,7 @@ key you choose (or none at all, fully local), for $0. No account, no
 telemetry, no data leaving the machine except to the model provider you
 configured.
 
-Built by Ankush Singh (BSc Computer Science, Scaler School of Technology;
+Built by Ankush Singh (B.Tech Computer Science student at BITS Pilani and Scaler School of Technology;
 BS Data Science, BITS Pilani online) — first for himself, then for other
 students and founders.
 
@@ -74,7 +74,7 @@ Verify an install any time with `npm run doctor` in `app/`.
 
 ## Status (18 Nov 2026)
 
-246/246 tests pass (22 live-server Phase A + 30 mocked provider unit +
+267/267 tests pass (22 live-server Phase A + 30 mocked provider unit +
 37 Phases B–E + 42 product-expansion + 12 improvement-cycle + 12 cycle-2
 + 22 cycle-3 + 19 cycle-4 + 27 cycle-5 + 5 cycle-6 + 18 cycle-7),
 including Phase A2 native function calling for OpenAI + Anthropic (unit-tested only,
