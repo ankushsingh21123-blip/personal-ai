@@ -9,9 +9,7 @@ key you choose (or none at all, fully local), for $0. No account, no
 telemetry, no data leaving the machine except to the model provider you
 configured.
 
-Built by Ankush Singh (B.Tech Computer Science student at BITS Pilani and Scaler School of Technology;
-BS Data Science, BITS Pilani online) — first for himself, then for other
-students and founders.
+Built by [Ankush Singh](https://ankushsingh21123-blip.github.io/fieldwork/), a computer science student at BITS Pilani. I started with my own workflows and then adapted the assistant for other students and founders.
 
 > **Name note:** the product is **Piplet**. The GitHub repo slug stays
 > `personal-ai` because the URL is shared and referenced; renaming the
