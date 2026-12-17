@@ -1,20 +1,20 @@
 <img src="app/public/logo.svg" alt="Piplet logo" width="72" height="72">
 
-# Piplet — your own fast personal AI, on your own devices
+# Piplet
 
-Piplet is a personal AI that works like a human operator, only faster: it
-sees your screen, decides, acts, and re-checks — on your laptop, your
-phone, and your own cloud node. It runs on hardware you own, with any API
-key you choose (or none at all, fully local), for $0. No account, no
-telemetry, no data leaving the machine except to the model provider you
-configured.
+Run a personal assistant on your computer. Try it with a simple goal like **List my workspace and check for existing routines.** Piplet divides that job between three local workers, shows the result and keeps a history in SQLite. You can try this workflow without a model account.
 
-Built by [Ankush Singh](https://ankushsingh21123-blip.github.io/fieldwork/), a computer science student at BITS Pilani. I started with my own workflows and then adapted the assistant for other students and founders.
+[First run on Windows](docs/first-local-run.md) · [Setup for other systems](SETUP.md) · [Worker test results](docs/worker-checks.md)
 
-> **Name note:** the product is **Piplet**. The GitHub repo slug stays
-> `personal-ai` because the URL is shared and referenced; renaming the
-> repo is a decision for Ankush. The internal service id
-> `ankush-personal-ai` is likewise unchanged.
+## What happens when you run a goal?
+
+1. Open the Sub-agents panel, enter a goal and select **Run sub-agents**. The form accepts one submission at a time. You can type the next draft while it runs.
+2. The default workers inspect files, notes, memory and routines using a fixed list of read-only tools. The local summary counts completed workers. Check individual results before treating a task as successful.
+3. Reload the page to see saved runs. A timeout or freeze marks unfinished work as failed. An already running provider call can finish in the background, but its late result cannot overwrite the recorded outcome.
+
+Keep the server on your own machine. The optional browser and desktop features can act on real apps. External providers may receive the material you send them and charge for usage. See [the data guide](PRIVACY.md).
+
+Built by [Ankush Singh](https://github.com/ankushsingh21123-blip), a computer science student at BITS Pilani.
 
 ## What it does
 
@@ -43,7 +43,7 @@ Built by [Ankush Singh](https://ankushsingh21123-blip.github.io/fieldwork/), a c
 ## Quick start (laptop)
 
 ```bash
-git clone https://github.com/ankushsingh21123-blip/personal-ai.git
+git clone --branch piplet-worker-lifecycle https://github.com/ankushsingh21123-blip/personal-ai.git
 cd personal-ai
 bash setup-app.sh            # Linux/macOS/WSL — or .\setup-app.ps1 on Windows
 ```
@@ -69,40 +69,3 @@ Verify an install any time with `npm run doctor` in `app/`.
   agent verifies with the tests-must-pass gate.
 - [`app/tests/TEST-REPORT.md`](app/tests/TEST-REPORT.md) — test evidence,
   model names, timings, and the live-vs-mocked boundary.
-
-## Status (18 Nov 2026)
-
-267/267 tests pass (22 live-server Phase A + 30 mocked provider unit +
-37 Phases B–E + 42 product-expansion + 12 improvement-cycle + 12 cycle-2
-+ 22 cycle-3 + 19 cycle-4 + 27 cycle-5 + 5 cycle-6 + 18 cycle-7),
-including Phase A2 native function calling for OpenAI + Anthropic (unit-tested only,
-mocked fetch — no live keys on the build VM) and 29 deny-first tools;
-cycle 2 added a hash-chained audit log with run receipts and a 23-task
-eval harness (deterministic across repetitions, incl. 3 computer-use tasks);
-cycle 3 added a skills system (5 human-approved skills, progressively
-disclosed, hash-pinned approval — see `docs/SKILLS.md`) plus Skills and
-Audit panels in the UI;
-cycle 4 added Memory v2 (timestamped scoped facts, FTS5 recall with
-citations, contradiction history, hard-delete forget, 4 memory tools);
-cycle 5 fixed the 18 Nov deep audit in severity order (secrets leak in
-search, app-write gate, Telegram/WhatsApp fail-closed, turn budget +
-freeze gating, usage accounting, configured provider order, and the
-frontend Highs — see `audit-2026-11-18.md` and
-`app/tests/TEST-REPORT.md`); the verify-fix cycle added Ollama-only
-generation/timeout bounds so skill-loaded turns complete on slow local
-hardware, and serial test execution after shared-DB flakes;
-the computer-use cycle added stateful browser sessions (multi-tab, forms,
-DOM + accessibility tree, screenshots, zoom, console/network
-observation, downloads), DOM CHECK verification after every action,
-desktop input via CDP/Xvfb (proven live on a virtual X11 session), the
-`computer_use` tool (29 tools total), budgeted multi-step flows, and the
-zoom-fixed observe loop;
-64 security checks pass (npm audit skipped on the VM — endpoint
-unreachable, re-run on the laptop). The 17 Nov cycle added 4 tools
-(`create_approval`, `file_info`, `append_file`, `recent_activity`),
-redirect-safe `web_fetch`, and a multilingual UI (English/Hindi/Telugu,
-UI chrome only). The live paths for vision, desktop-agent execution,
-ADB control, Telegram/WhatsApp, two-node sync, and external browser
-navigation are **unproven** until they run on the laptop/phone/cloud —
-the test report says exactly what was observed and what was mocked.
-Nothing here claims otherwise.
