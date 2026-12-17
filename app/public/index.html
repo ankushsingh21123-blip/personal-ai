@@ -28,9 +28,30 @@
     <div id="messages" aria-live="polite"></div>
     <form id="chat-form">
       <input id="chat-input" maxlength="4000" data-i18n-ph="chat_placeholder" placeholder="Ask me to list files, read AGENT.md, write a note, run ‘date’… — I never send, post or spend without a draft first." autocomplete="off" aria-label="Chat message" autofocus>
+      <button id="voice-btn" type="button" data-i18n="voice_btn">Voice</button>
       <button type="submit" data-i18n="send">Send</button>
     </form>
+    <p><small id="voice-status" role="status"></small></p>
     <p class="hint" data-i18n="chat_hint">Never paste API keys in chat — use Settings above. Your token is in <code>.env.local</code> (git-ignored). This page is served from 127.0.0.1 only — it never leaves your machine.</p>
+  </section>
+  <section id="compare-box">
+    <h2 data-i18n="compare_title">Compare providers — side-by-side replies (configured models)</h2>
+    <p class="hint" data-i18n="compare_hint">Runs your prompt across all configured providers in parallel so you can compare speed and output.</p>
+    <form id="compare-form">
+      <input id="compare-prompt" maxlength="4000" data-i18n-ph="compare_ph" placeholder="Prompt to compare across configured models…" aria-label="Compare prompt">
+      <button type="submit" data-i18n="compare_submit">Compare models</button>
+    </form>
+    <div id="compare-results"></div>
+  </section>
+  <section id="subagents-box">
+    <h2 data-i18n="subagents_title">Sub-agents — bounded parallel workers &amp; shared blackboard</h2>
+    <p class="hint" data-i18n="subagents_hint">Runs read-only researcher, planner, and reviewer workers in parallel under the same freeze and audit gates.</p>
+    <form id="subagent-form">
+      <input id="subagent-goal" maxlength="2000" data-i18n-ph="subagents_ph" placeholder="Goal for sub-agents (e.g. Inspect workspace & recall memory for internship plan)…" aria-label="Sub-agent goal">
+      <button type="submit" data-i18n="subagents_submit">Run sub-agents</button>
+    </form>
+    <div id="subagents-result" role="status"></div>
+    <ul id="subagents-list"></ul>
   </section>
   <section id="settings-box">
     <h2 data-i18n="settings_title">Settings — API keys &amp; providers</h2>

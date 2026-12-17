@@ -66,6 +66,8 @@ const notifyMod = require('./notify');
 const replay = require('./replay');
 const routeMod = require('./route');
 const { redact } = require('./secrets');
+const subagents = require('./subagents');
+const mcpClient = require('./mcp-client');
 
 // --- .env.local (git-ignored) ------------------------------------------------
 const ENV_PATH = path.join(__dirname, '.env.local');
@@ -133,6 +135,7 @@ app.use('/api', (req, res, next) => {
   rateLimit(req, res, next);
 });
 app.use('/api/brain/test', brainRateLimit);
+app.use('/api/brain/compare', brainRateLimit);
 app.use('/api/settings/test', brainRateLimit); // same quota protection: a test call burns a model call
 
 // --- auth (timing-safe compare) --------------------------------------------
@@ -397,6 +400,27 @@ app.post('/api/brain/test', async (req, res) => {
     const r = await brain.ask('Reply with the word OK only.', provider);
     res.json({ ok: true, model: r.model, provider: r.provider, tried: r.tried, text: r.text });
   } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+app.post('/api/brain/compare', async (req, res) => {
+  if (freeze.isFrozen()) return res.status(423).json({ ok: false, error: 'frozen: agent stopped by user — unfreeze to resume' });
+  const prompt = req.body?.prompt;
+  const providers = req.body?.providers;
+  if (typeof prompt !== 'string' || !prompt.trim()) return res.status(400).json({ ok: false, error: 'prompt required' });
+  if (prompt.length > 4000) return res.status(400).json({ ok: false, error: 'prompt too long (max 4000 chars)' });
+  if (providers !== undefined && (!Array.isArray(providers) || providers.some(p => typeof p !== 'string'))) {
+    return res.status(400).json({ ok: false, error: 'providers must be an array of provider names' });
+  }
+  try {
+    const out = await brain.withDeadline(brain.compareProviders(prompt.trim(), providers), turnBudgetMs(), 'compare');
+    tools.audit('brain.compare', { providers: out.results.map(r => r.provider) }, true, `compared ${out.results.length} providers`);
+    res.json({ ok: true, ...out });
+  } catch (e) {
+    if (e.code === 'TURN_BUDGET' || /exceeded its budget/.test(String(e.message))) {
+      return res.status(504).json({ ok: false, error: 'compare exceeded its time budget' });
+    }
+    res.status(400).json({ ok: false, error: e.message });
+  }
 });
 
 app.post('/api/tools', async (req, res) => {
@@ -709,11 +733,80 @@ app.post('/api/computer-use/act', async (req, res) => {
     res.json({ ok: true, ...out });
   } catch (e) { res.status(403).json({ ok: false, error: e.message }); }
 });
-app.post('/api/computer-use/flow', async (req, res) => {
+app.post('/api/computer-use/dry-run', async (req, res) => {
   try {
-    const out = await computerUseMod.getComputerUse().runFlow(req.body?.steps || [], { session: req.body?.session, budgetMs: req.body?.budgetMs });
+    const out = await computerUseMod.getComputerUse().dryRun({ ...(req.body || {}), allowLoopback: false });
     res.json({ ok: true, ...out });
   } catch (e) { res.status(403).json({ ok: false, error: e.message }); }
+});
+app.post('/api/computer-use/flow', async (req, res) => {
+  try {
+    const out = await computerUseMod.getComputerUse().runFlow(req.body?.steps || [], {
+      session: req.body?.session,
+      budgetMs: req.body?.budgetMs,
+      selfHeal: !!req.body?.selfHeal,
+      dryRun: !!req.body?.dryRun,
+    });
+    res.json({ ok: true, ...out });
+  } catch (e) { res.status(403).json({ ok: false, error: e.message }); }
+});
+
+// --- subagents: bounded parallel workers + shared blackboard ----------------
+app.get('/api/subagents', (req, res) => {
+  try { res.json({ ok: true, runs: subagents.listSubagentRuns(20) }); }
+  catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+app.get('/api/subagents/:id', (req, res) => {
+  const runRow = subagents.getSubagentRun(req.params.id);
+  if (!runRow) return res.status(404).json({ ok: false, error: 'subagent run not found' });
+  res.json({ ok: true, run: runRow });
+});
+app.post('/api/subagents/run', async (req, res) => {
+  if (freeze.isFrozen()) return res.status(423).json({ ok: false, error: 'frozen: agent stopped by user — unfreeze to resume' });
+  const { goal, scope, tasks, useBrain, persistMemory, budgetMs } = req.body || {};
+  if (typeof goal !== 'string' || !goal.trim()) return res.status(400).json({ ok: false, error: 'goal required' });
+  try {
+    const out = await subagents.runSubagentWorkflow(goal, {
+      scope, tasks, useBrain: !!useBrain, persistMemory: !!persistMemory, budgetMs,
+    });
+    res.json({ ok: true, ...out });
+  } catch (e) {
+    if (/^frozen:/.test(String(e.message))) return res.status(423).json({ ok: false, error: e.message });
+    res.status(400).json({ ok: false, error: redact(String(e.message)).slice(0, 300) });
+  }
+});
+
+// --- MCP client: allowlisted stdio servers (e.g. rea, personal-ai) ---------
+app.get('/api/mcp/servers', (req, res) => {
+  res.json({ ok: true, servers: mcpClient.listMcpServers() });
+});
+app.get('/api/mcp/tools', async (req, res) => {
+  if (freeze.isFrozen()) return res.status(423).json({ ok: false, error: 'frozen: agent stopped by user — unfreeze to resume' });
+  const serverName = typeof req.query.server === 'string' ? req.query.server : 'personal-ai';
+  try {
+    const out = await mcpClient.listRemoteTools(serverName);
+    res.json({ ok: true, ...out });
+  } catch (e) { res.status(400).json({ ok: false, error: redact(String(e.message)).slice(0, 300) }); }
+});
+app.post('/api/mcp/call', async (req, res) => {
+  if (freeze.isFrozen()) return res.status(423).json({ ok: false, error: 'frozen: agent stopped by user — unfreeze to resume' });
+  const { server: serverName, tool, args } = req.body || {};
+  if (typeof serverName !== 'string' || typeof tool !== 'string') {
+    return res.status(400).json({ ok: false, error: 'server and tool required' });
+  }
+  // The web UI only needs action previews and reference lookups. A past
+  // approval for an unrelated job must never grant a general tool call.
+  const preview = serverName === 'personal-ai' && tool === 'computer_use_dry_run';
+  const guidance = serverName === 'rea' && tool === 'search_guidance';
+  if (!preview && !guidance) return res.status(403).json({ ok: false, error: 'Tool unavailable in the web UI' });
+  try {
+    const out = await mcpClient.callRemoteTool(serverName, tool, args || {});
+    res.json({ ...out });
+  } catch (e) {
+    const msg = redact(String(e.message)).slice(0, 300);
+    if (/^denied:/.test(msg)) return res.status(403).json({ ok: false, error: msg });
+    res.status(400).json({ ok: false, error: msg });
+  }
 });
 
 // --- sync (Phase D) -------------------------------------------------------------
@@ -938,7 +1031,7 @@ if (process.env.TELEGRAM_ENABLED !== 'no') {
 }
 
 const server = app.listen(PORT, HOST, () => {
-  console.log(`[personal-ai] listening on http://${HOST}:${PORT}${HOST === '127.0.0.1' ? ' (loopback only)' : ' (HOST override — private container network only)'}`);
+  console.log(`[personal-ai] listening on http://${HOST}:${server.address().port}${HOST === '127.0.0.1' ? ' (loopback only)' : ' (HOST override — private container network only)'}`);
   console.log(`[personal-ai] workspace: ${tools.WORKSPACE}`);
 });
 // H-15: a bind failure (port already in use) used to surface as an

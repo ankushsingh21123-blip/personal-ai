@@ -28,7 +28,7 @@ const os = require('os');
 const path = require('path');
 const { audit, safePath, WORKSPACE } = require('./tools');
 const { assertNotFrozen } = require('./freeze');
-const { validateUrl, capability } = require('./browser');
+const { validateUrl, capability, launchOptions } = require('./browser');
 
 const MAX_TABS = 10;
 const IDLE_CLOSE_MS = 10 * 60 * 1000;
@@ -339,15 +339,7 @@ async function stateDigest(page) {
   }
 }
 
-function launchOptions(extra = {}) {
-  const opts = { headless: extra.headed ? false : true, args: ['--no-sandbox'] };
-  const proxyServer = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
-  if (proxyServer) {
-    opts.proxy = { server: proxyServer };
-    if (process.env.NO_PROXY) opts.proxy.bypass = process.env.NO_PROXY;
-  }
-  return opts;
-}
+// Browser launch options come from ./browser (single source of truth).
 
 // One persistent browser session: a Playwright persistent context with
 // numbered tabs. `driver` injection (tests) supplies a single fake page;
@@ -544,9 +536,12 @@ class StatefulBrowserSession {
     this.assertOpen();
     const t0 = Date.now(); // v2: every action reports its own latency (ms)
     const a = validateAction(rawAction);
-    // URL policy is enforced BEFORE any browser launches: a denied URL
-    // must never cost a Chromium process.
+    // URL and approval policies are enforced BEFORE any browser launches:
+    // a denied URL or unapproved submit/upload/download must never cost a Chromium process.
     if (a.action === 'navigate' || (a.action === 'new_tab' && a.url !== undefined)) this._checkUrl(a.url);
+    if (a.action === 'submit') this._checkApproved(a.approvalId, 'form submit');
+    if (a.action === 'set_files') this._checkApproved(a.approvalId, 'file upload');
+    if (a.action === 'click' && a.expectDownload) this._checkApproved(a.approvalId, 'download');
     this.lastUsedAt = Date.now();
     const tab = await this.ensureContext();
     const page = tab.page;

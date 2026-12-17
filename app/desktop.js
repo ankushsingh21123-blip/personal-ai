@@ -23,7 +23,7 @@ const { get } = require('./db');
 const MAX_ACTIONS = 20;
 const MAX_UNCHANGED = 2;
 
-const SCREEN_ACTIONS = new Set(['click', 'double_click', 'right_click', 'drag', 'move', 'zoom', 'type', 'scroll', 'key', 'screenshot', 'wait']);
+const SCREEN_ACTIONS = new Set(['click', 'double_click', 'right_click', 'drag', 'move', 'zoom', 'type', 'scroll', 'key', 'screenshot', 'wait', 'uia_snapshot']);
 
 // Validate a screen action before anything executes. Throws on anything
 // outside the allowlist. `approvalId` is required when destructive=true —
@@ -118,6 +118,16 @@ class DesktopAgentClient {
     if (!r.ok) throw new Error(`desktop agent screenshot HTTP ${r.status}`);
     const j = await r.json();
     if (!j.imageBase64) throw new Error('desktop agent returned no image');
+    return j;
+  }
+
+  async uiaSnapshot() {
+    const r = await this.fetch(`${this.baseUrl}/uia`, {
+      headers: { 'X-Anku-Token': this.token },
+      signal: AbortSignal.timeout(30000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `desktop agent uia HTTP ${r.status}`);
     return j;
   }
 }

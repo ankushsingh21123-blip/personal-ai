@@ -23,7 +23,7 @@ function applyLang() {
 function loadAll() {
   loadStatus(); loadJobs(); loadApprovals(); loadNotes(); loadFreeze();
   loadQueue(); loadRoutines(); loadSettings(); loadNotifications(); loadSync(); loadReplay();
-  loadSkills(); loadMemoryFacts();
+  loadSkills(); loadMemoryFacts(); loadSubagents();
 }
 const H = { 'Content-Type': 'application/json', 'X-Anku-Token': token };
 async function api(path, opts = {}) {
@@ -352,6 +352,100 @@ document.getElementById('chat-form').addEventListener('submit', async e => {
     addMsg(`<div class="msg"><b>${esc(t('error_label'))}:</b> ${esc(err.message)}</div>`);
   }
   loadJobs();
+});
+const voiceBtn = document.getElementById('voice-btn');
+const voiceStatus = document.getElementById('voice-status');
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let voiceRec = null;
+let voiceListening = false;
+if (voiceBtn) {
+  if (!SpeechRec) {
+    voiceBtn.disabled = true;
+    if (voiceStatus) voiceStatus.textContent = t('voice_unsupported');
+  } else {
+    voiceBtn.addEventListener('click', () => {
+      if (voiceListening && voiceRec) {
+        voiceRec.stop();
+        return;
+      }
+      voiceRec = new SpeechRec();
+      voiceRec.lang = lang === 'hi' ? 'hi-IN' : lang === 'te' ? 'te-IN' : 'en-US';
+      voiceRec.interimResults = false;
+      voiceRec.maxAlternatives = 1;
+      voiceListening = true;
+      voiceBtn.classList.add('listening');
+      voiceBtn.textContent = t('voice_stop');
+      if (voiceStatus) voiceStatus.textContent = t('voice_listening');
+      voiceRec.onresult = (ev) => {
+        const transcript = ev?.results?.[0]?.[0]?.transcript || '';
+        if (transcript) {
+          const inp = document.getElementById('chat-input');
+          inp.value = inp.value ? `${inp.value.trim()} ${transcript}` : transcript;
+          inp.focus();
+        }
+      };
+      voiceRec.onerror = (ev) => {
+        if (voiceStatus) voiceStatus.textContent = `${t('error_label')}: ${ev?.error || 'voice failed'}`;
+      };
+      voiceRec.onend = () => {
+        voiceListening = false;
+        voiceBtn.classList.remove('listening');
+        voiceBtn.textContent = t('voice_btn');
+        if (voiceStatus && voiceStatus.textContent === t('voice_listening')) voiceStatus.textContent = '';
+      };
+      voiceRec.start();
+    });
+  }
+}
+document.getElementById('compare-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const promptEl = document.getElementById('compare-prompt');
+  const outEl = document.getElementById('compare-results');
+  const prompt = promptEl.value.trim();
+  if (!prompt) return;
+  outEl.innerHTML = `<p class="hint">${esc(t('compare_running'))}</p>`;
+  try {
+    const r = await api('/api/brain/compare', { method: 'POST', body: JSON.stringify({ prompt }) });
+    outEl.innerHTML = (r.results || []).map(x => x.ok
+      ? `<div class="compare-item"><b>${esc(x.provider)}</b> (${esc(x.model || '')}) · ${x.latencyMs}ms<div>${esc(x.text)}</div></div>`
+      : `<div class="compare-item failed"><b>${esc(x.provider)}</b> · ${x.latencyMs}ms · ${esc(t('error_label'))}: ${esc(x.error || 'failed')}</div>`
+    ).join('') || `<p class="hint">${esc(t('error_label'))}</p>`;
+  } catch (err) {
+    outEl.innerHTML = `<div class="section-error">${esc(t('error_label'))}: ${esc(err.message)}</div>`;
+  }
+});
+async function loadSubagents() {
+  try {
+    const r = await api('/api/subagents');
+    document.getElementById('subagents-list').innerHTML = (r.runs || []).map(x =>
+      `<li><b>${esc(x.id)}</b> [${esc(x.status)}] ${esc(x.goal)} — ${esc(x.summary || '')} (${x.total_ms ?? '?'}ms)</li>`
+    ).join('') || `<li>${esc(t('no_subagents'))}</li>`;
+  } catch (e) { sectionError('subagents-list', e, loadSubagents); }
+}
+document.getElementById('subagent-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit.disabled) return;
+  const goalEl = document.getElementById('subagent-goal');
+  const outEl = document.getElementById('subagents-result');
+  const submitted = goalEl.value;
+  const goal = submitted.trim();
+  if (!goal) return;
+  submit.disabled = true;
+  form.setAttribute('aria-busy', 'true');
+  try {
+    outEl.textContent = t('subagents_running');
+    const r = await api('/api/subagents/run', { method: 'POST', body: JSON.stringify({ goal }) });
+    outEl.textContent = `${r.summary} (${r.totalMs}ms)`;
+    if (goalEl.value === submitted) goalEl.value = '';
+    loadSubagents();
+  } catch (err) {
+    outEl.textContent = `${t('error_label')}: ${err.message}`;
+  } finally {
+    submit.disabled = false;
+    form.removeAttribute('aria-busy');
+  }
 });
 document.getElementById('refresh-jobs').addEventListener('click', loadJobs);
 document.getElementById('approval-form').addEventListener('submit', async e => {

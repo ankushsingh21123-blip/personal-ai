@@ -115,6 +115,7 @@ const SETTING_VARS = {
   ANTHROPIC_MODEL: { kind: 'model' },
   OLLAMA_MODEL: { kind: 'model' },
   OLLAMA_VISION_MODEL: { kind: 'model' },
+  OLLAMA_NUM_CTX: { kind: 'int', min: 512, max: 262144 },
   ANTHROPIC_MAX_TOKENS: { kind: 'int', min: 1, max: 100000 },
   DESKTOP_AGENT_PORT: { kind: 'int', min: 1024, max: 65535 },
   BRAIN_PROVIDERS: { kind: 'order' },

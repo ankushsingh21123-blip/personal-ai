@@ -36,10 +36,16 @@ const path = require('path');
 const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash'];
 const GROQ_MODEL = 'openai/gpt-oss-120b';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'qwen3:0.6b';
-// Context: laptop should use 32768 (OLLAMA_NUM_CTX=32768 in .env.local).
-// This VM keeps 2048 for the tiny 0.6b model — 32768 would OOM it.
-const OLLAMA_NUM_CTX = Number(process.env.OLLAMA_NUM_CTX || 2048);
-const OLLAMA_HOST = (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '');
+// M-20: read Ollama settings dynamically per call so Settings UI updates take
+// effect immediately without restarting the server.
+function ollamaModel() { return process.env.OLLAMA_MODEL || 'qwen3:0.6b'; }
+function ollamaNumCtx() {
+  const n = Number(process.env.OLLAMA_NUM_CTX || 2048);
+  return Number.isFinite(n) && n >= 512 ? Math.min(Math.floor(n), 262144) : 2048;
+}
+function ollamaHost() {
+  return (process.env.OLLAMA_HOST || 'http://127.0.0.1:11434').replace(/\/$/, '');
+}
 const GEMINI_HELPER = path.join(os.homedir(), 'workspace/custom-connectors/custom.gemini/bin/gemini.py');
 
 // Output cap + provider timeout (audit 18 Nov 2026, H-13/M-31): every
@@ -480,14 +486,15 @@ async function anthropicGenerateWithTools(messages) {
 }
 
 async function ollama(prompt) {
-  const data = await postJson(`${OLLAMA_HOST}/api/chat`, {
-    model: OLLAMA_MODEL, stream: false,
-    options: { num_ctx: OLLAMA_NUM_CTX, num_predict: ollamaNumPredict(), temperature: 0.2 },
+  const model = ollamaModel();
+  const data = await postJson(`${ollamaHost()}/api/chat`, {
+    model, stream: false,
+    options: { num_ctx: ollamaNumCtx(), num_predict: ollamaNumPredict(), temperature: 0.2 },
     messages: [{ role: 'user', content: prompt }],
   }, {}, ollamaTimeoutMs());
   const text = data?.message?.content;
   if (!text) throw new Error('empty Ollama response');
-  return { text, model: OLLAMA_MODEL, provider: 'ollama', usage: normalizeUsage(data, prompt, text) };
+  return { text, model, provider: 'ollama', usage: normalizeUsage(data, prompt, text) };
 }
 
 // Provider registry. Every provider exposes chat(prompt) returning
@@ -791,11 +798,60 @@ async function agentLoopMulti(toolsPrompt, textPrompt, executor, opts = {}) {
 
 async function ollamaReachable() {
   try {
-    const res = await fetch(`${OLLAMA_HOST}/api/tags`, { signal: AbortSignal.timeout(5000) });
+    const res = await fetch(`${ollamaHost()}/api/tags`, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) return false;
     const data = await res.json();
     return (data.models || []).map(m => m.name);
   } catch { return false; }
 }
 
-module.exports = { ask, askWith, agentLoop, agentLoopMulti, parseGeminiResponse, parseOpenAIResponse, parseAnthropicResponse, toJsonSchema, openaiTools, anthropicTools, TOOL_DECLARATIONS, ollamaReachable, GEMINI_MODELS, GROQ_MODEL, OLLAMA_MODEL, resolveOrder, estimateTokens, normalizeUsage, sumUsage, withDeadline, maxOutputTokens, groqBudget, PROVIDER_TIMEOUT_MS, ollamaNumPredict, ollamaTimeoutMs };
+// Benign multi-provider parallel comparison: runs a normal user prompt
+// across multiple configured providers concurrently and returns side-by-side
+// outputs, latency, and token usage. Never bypasses safety or alters models.
+async function compareProviders(prompt, providerList, opts = {}) {
+  if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt required');
+  if (prompt.length > 4000) throw new Error('prompt too long (max 4000 chars)');
+  const { redact } = require('./secrets');
+  const rawList = Array.isArray(providerList) && providerList.length > 0 ? providerList : resolveOrder();
+  const seen = new Set();
+  const targets = [];
+  for (const rawName of rawList) {
+    const name = normalizeProvider(rawName);
+    if (!PROVIDERS[name] || seen.has(name)) continue;
+    seen.add(name);
+    targets.push(name);
+    if (targets.length >= 6) break;
+  }
+  if (targets.length === 0) {
+    throw new Error('no valid or configured providers to compare — configure at least one provider or start Ollama');
+  }
+  const results = await Promise.all(targets.map(async (name) => {
+    const t0 = Date.now();
+    try {
+      const r = opts.chatFn
+        ? await opts.chatFn(name, prompt)
+        : await PROVIDERS[name].chat(prompt);
+      return {
+        provider: r.provider || name,
+        model: r.model || null,
+        ok: true,
+        text: String(r.text || ''),
+        usage: r.usage || null,
+        latencyMs: Date.now() - t0,
+      };
+    } catch (e) {
+      return {
+        provider: name,
+        model: null,
+        ok: false,
+        text: '',
+        usage: null,
+        latencyMs: Date.now() - t0,
+        error: redact(String(e?.message || e)).slice(0, 300),
+      };
+    }
+  }));
+  return { promptChars: prompt.length, results };
+}
+
+module.exports = { ask, askWith, compareProviders, agentLoop, agentLoopMulti, parseGeminiResponse, parseOpenAIResponse, parseAnthropicResponse, toJsonSchema, openaiTools, anthropicTools, TOOL_DECLARATIONS, ollamaReachable, ollamaModel, ollamaNumCtx, ollamaHost, GEMINI_MODELS, GROQ_MODEL, OLLAMA_MODEL, resolveOrder, estimateTokens, normalizeUsage, sumUsage, withDeadline, maxOutputTokens, groqBudget, PROVIDER_TIMEOUT_MS, ollamaNumPredict, ollamaTimeoutMs };

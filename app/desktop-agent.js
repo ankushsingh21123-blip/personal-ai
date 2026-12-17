@@ -241,6 +241,51 @@ async function doKey(keyName) {
   return { ok: true, key: keyName };
 }
 
+// Windows UI Automation (UIA) accessibility snapshot for the foreground window.
+// Returns structured elements (role, name, automationId, rect, centerNorm) so
+// native Windows apps can be grounded structurally before falling back to pixels.
+async function doUiaSnapshot() {
+  await refuseIfAdminPrompt();
+  const ps = ADD_TYPE_MOUSE +
+    `Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms;` +
+    `$bounds=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds;` +
+    `$sw=[double]$bounds.Width; $sh=[double]$bounds.Height;` +
+    `$hwnd=[Mouse]::GetForegroundWindow();` +
+    `$root=if($hwnd -ne [IntPtr]::Zero){[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)}else{[System.Windows.Automation.AutomationElement]::RootElement};` +
+    `$winName=$root.Current.Name;` +
+    `$walker=[System.Windows.Automation.TreeWalker]::ControlViewWalker;` +
+    `$items=New-Object System.Collections.Generic.List[object];` +
+    `$queue=New-Object System.Collections.Generic.Queue[object];` +
+    `$queue.Enqueue($root);` +
+    `while($queue.Count -gt 0 -and $items.Count -lt 120){` +
+      `$el=$queue.Dequeue();` +
+      `try{` +
+        `$cur=$el.Current; $r=$cur.BoundingRectangle;` +
+        `$ct=([string]$cur.ControlType.ProgrammaticName -replace '^ControlType\\.','').ToLowerInvariant();` +
+        `if(-not $cur.IsOffscreen -and $r.Width -gt 0 -and $r.Height -gt 0 -and $sw -gt 0 -and $sh -gt 0){` +
+          `$name=[string]$cur.Name; $aid=[string]$cur.AutomationId;` +
+          `if($name -or $aid){` +
+            `$items.Add([pscustomobject]@{` +
+              `role=$ct; name=$name.Substring(0,[Math]::Min($name.Length,80));` +
+              `selector=if($aid){'#'+$aid}else{''};` +
+              `automationId=$aid;` +
+              `isEnabled=[bool]$cur.IsEnabled; isPassword=[bool]$cur.IsPassword;` +
+              `rect=[pscustomobject]@{x=[int][Math]::Round($r.X);y=[int][Math]::Round($r.Y);width=[int][Math]::Round($r.Width);height=[int][Math]::Round($r.Height)};` +
+              `centerNorm=[pscustomobject]@{x=[Math]::Round([Math]::Min(1,[Math]::Max(0,($r.X+$r.Width/2)/$sw)),4);y=[Math]::Round([Math]::Min(1,[Math]::Max(0,($r.Y+$r.Height/2)/$sh)),4)}` +
+            `});` +
+          `}` +
+        `}` +
+        `$child=$walker.GetFirstChild($el); $c=0;` +
+        `while($child -ne $null -and $c -lt 40){ $queue.Enqueue($child); $child=$walker.GetNextSibling($child); $c++ }` +
+      `}catch{}` +
+    `}` +
+    `[pscustomobject]@{window=$winName; screen=[pscustomobject]@{width=$bounds.Width;height=$bounds.Height}; entries=$items} | ConvertTo-Json -Depth 4 -Compress;`;
+  const raw = await runPs(ps);
+  const parsed = JSON.parse(String(raw || '{}').trim() || '{}');
+  const entries = Array.isArray(parsed.entries) ? parsed.entries : (parsed.entries ? [parsed.entries] : []);
+  return { ok: true, window: parsed.window || '', screen: parsed.screen || null, entries };
+}
+
 // --- On-screen indicator ------------------------------------------------------
 // A small always-on-top window ("Piplet is controlling the desktop")
 // with a Freeze button. Best-effort: if it fails to spawn, the agent logs
@@ -254,11 +299,14 @@ function showIndicator() {
     `$f=New-Object System.Windows.Forms.Form; $f.Text='Piplet'; $f.TopMost=$true; $f.Width=340; $f.Height=90; $f.StartPosition='Manual'; $f.Location=New-Object System.Drawing.Point(20,20);` +
     `$l=New-Object System.Windows.Forms.Label; $l.Text='Piplet is controlling the desktop'; $l.Width=300; $l.Top=10; $l.Left=10; $f.Controls.Add($l);` +
     `$b=New-Object System.Windows.Forms.Button; $b.Text='Freeze'; $b.Top=40; $b.Left=10; $b.Width=100;` +
-    `$b.Add_Click({ try { Invoke-RestMethod -Uri 'http://127.0.0.1:${appPort}/api/freeze' -Method Post -Headers @{'X-Anku-Token'='${TOKEN}'; 'Content-Type'='application/json'} -Body '{"frozen":true,"reason":"indicator button"}' -TimeoutSec 5 | Out-Null } catch {} });` +
+    `$b.Add_Click({ try { Invoke-RestMethod -Uri 'http://127.0.0.1:${appPort}/api/freeze' -Method Post -Headers @{'X-Anku-Token'=$env:PI_AGENT_TOKEN; 'Content-Type'='application/json'} -Body '{"frozen":true,"reason":"indicator button"}' -TimeoutSec 5 | Out-Null } catch {} });` +
     `$f.Controls.Add($b); [void]$f.ShowDialog();`;
   const { spawn } = require('child_process');
   try {
-    indicatorProc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { stdio: 'ignore' });
+    indicatorProc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      stdio: 'ignore',
+      env: { ...process.env, PI_AGENT_TOKEN: TOKEN },
+    });
     indicatorProc.on('exit', () => { indicatorProc = null; });
   } catch (e) {
     console.error('[desktop-agent] indicator failed to start (continuing without it):', e.message);
@@ -280,14 +328,28 @@ function authed(req) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 100 * 1024) reject(new Error('body too large')); });
-    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { reject(new Error('bad JSON')); } });
-    req.on('error', reject);
+    let done = false;
+    req.on('data', (c) => {
+      if (done) return;
+      data += c;
+      if (data.length > 100 * 1024) {
+        done = true;
+        req.destroy();
+        reject(new Error('body too large'));
+      }
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      try { resolve(JSON.parse(data || '{}')); } catch { reject(new Error('bad JSON')); }
+    });
+    req.on('error', (e) => { if (!done) { done = true; reject(e); } });
   });
 }
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   if (req.url === '/health' && req.method === 'GET') {
     res.writeHead(200); res.end(JSON.stringify({ ok: true, service: 'ankush-desktop-agent' })); return;
   }
@@ -299,9 +361,20 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: true, imageBase64: buf.toString('base64'), mimeType: 'image/png' }));
       return;
     }
+    if (req.url === '/uia' && req.method === 'GET') {
+      const uia = await doUiaSnapshot();
+      res.writeHead(200);
+      res.end(JSON.stringify(uia));
+      return;
+    }
     if (req.url === '/action' && req.method === 'POST') {
       const body = await readBody(req);
       const action = validateAction(body, { approvalId: body.approvalId });
+      if (action.action === 'uia_snapshot') {
+        const uia = await doUiaSnapshot();
+        res.writeHead(200); res.end(JSON.stringify(uia));
+        return;
+      }
       showIndicator();
       let out;
       if (action.action === 'click') out = await doClick(action.x, action.y);

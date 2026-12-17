@@ -122,16 +122,32 @@ function groundFromSnapshot(task, entries, viewport) {
   };
 }
 
-// Full grounding step: provider vision first when one is available,
-// DOM-geometry fallback when it is not (or when the caller asks for it
-// with opts.preferDom). The return always carries `grounder` so the
-// caller — and the audit log — can tell which path produced the point.
-// opts.snapshotEntries + opts.viewport are required for the fallback.
+// Ground against Windows UI Automation (UIA) accessibility entries
+// using the exact same scored matching + F-1 minimum-score floor, labelled
+// honestly as 'windows-uia'.
+function groundFromUia(task, uiaEntries, screenBounds) {
+  const res = groundFromSnapshot(task, uiaEntries, screenBounds || { width: 1920, height: 1080 });
+  return { ...res, grounder: 'windows-uia' };
+}
+
+// Full grounding step: strict priority order (computer-use-architecture-review):
+//   1. Structured DOM geometry when requested (`opts.preferDom`)
+//   2. Structured Windows UIA tree when `opts.uiaEntries` matches cleanly
+//   3. Vision provider (`groundAction`) when a vision key/model exists
+//   4. DOM-geometry fallback when no vision provider is available.
+// The return always carries `grounder` so callers and audits know the source.
 async function groundWithFallback(task, imageBase64, opts = {}) {
-  const { snapshotEntries, viewport, mimeType = 'image/png', only } = opts;
+  const { snapshotEntries, uiaEntries, viewport, screenBounds, mimeType = 'image/png', only } = opts;
   if (opts.preferDom) {
     if (!snapshotEntries) throw new Error('dom grounding needs snapshotEntries');
     return { ...groundFromSnapshot(task, snapshotEntries, viewport), provider: null, model: null };
+  }
+  if (Array.isArray(uiaEntries) && uiaEntries.length > 0) {
+    try {
+      return { ...groundFromUia(task, uiaEntries, screenBounds), provider: null, model: null };
+    } catch (e) {
+      if (!/cannot_see/.test(String(e.message || ''))) throw e;
+    }
   }
   try {
     const r = await groundAction(task, imageBase64, mimeType, { only });
@@ -145,4 +161,4 @@ async function groundWithFallback(task, imageBase64, opts = {}) {
   }
 }
 
-module.exports = { groundFromSnapshot, groundWithFallback, scoreEntry, MIN_GROUND_SCORE };
+module.exports = { groundFromSnapshot, groundFromUia, groundWithFallback, scoreEntry, MIN_GROUND_SCORE };

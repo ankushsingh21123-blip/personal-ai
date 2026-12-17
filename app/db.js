@@ -165,6 +165,36 @@ db.exec(`
     INSERT INTO memory_facts_fts(memory_facts_fts, rowid, content, topic) VALUES ('delete', old.id, old.content, old.topic);
     INSERT INTO memory_facts_fts(rowid, content, topic) VALUES (new.id, new.content, new.topic);
   END;
+  CREATE TABLE IF NOT EXISTS subagent_runs (
+    id TEXT PRIMARY KEY,
+    goal TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'default',
+    status TEXT NOT NULL DEFAULT 'running',
+    blackboard_json TEXT NOT NULL DEFAULT '{}',
+    summary TEXT,
+    total_ms INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    finished_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS subagent_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES subagent_runs(id),
+    role TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    output_json TEXT NOT NULL DEFAULT '{}',
+    latency_ms INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    finished_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_outbox_status_retry ON outbox(status, next_retry_at);
+  CREATE INDEX IF NOT EXISTS idx_routine_runs_rid ON routine_runs(routine_id, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_screen_steps_sid ON screen_steps(session_id, step_index);
+  CREATE INDEX IF NOT EXISTS idx_audit_log_run_id ON audit_log(run_id);
+  CREATE INDEX IF NOT EXISTS idx_audit_log_hash ON audit_log(entry_hash) WHERE entry_hash IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications(read_at, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_memory_facts_scope ON memory_facts(scope, status, topic);
+  CREATE INDEX IF NOT EXISTS idx_subagent_tasks_run ON subagent_tasks(run_id, id ASC);
 `);
 
 // Migration: hash-chain columns on audit_log (cycle 2, 17 Nov 2026).
@@ -191,9 +221,33 @@ for (const table of ['messages', 'jobs', 'notes', 'approvals']) {
   db.exec(`UPDATE ${table} SET updated_at = created_at WHERE updated_at IS NULL`);
 }
 
-function all(sql, ...params) { return db.prepare(sql).all(...params); }
-function get(sql, ...params) { return db.prepare(sql).get(...params); }
-function run(sql, ...params) { return db.prepare(sql).run(...params); }
+// Bounded prepared-statement cache (M-28): avoids re-compiling SQL on every query.
+const stmtCache = new Map();
+function stmt(sql) {
+  let s = stmtCache.get(sql);
+  if (s) return s;
+  s = db.prepare(sql);
+  if (stmtCache.size >= 256) {
+    const oldest = stmtCache.keys().next().value;
+    stmtCache.delete(oldest);
+  }
+  stmtCache.set(sql, s);
+  return s;
+}
+function all(sql, ...params) { return stmt(sql).all(...params); }
+function get(sql, ...params) { return stmt(sql).get(...params); }
+function run(sql, ...params) { return stmt(sql).run(...params); }
+function withTx(fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+}
 
 function getSetting(key) {
   const row = get('SELECT value FROM settings WHERE key = ?', key);
@@ -215,4 +269,4 @@ function deviceId() {
   return id;
 }
 
-module.exports = { db, all, get, run, DB_PATH, getSetting, setSetting, deviceId };
+module.exports = { db, all, get, run, withTx, DB_PATH, getSetting, setSetting, deviceId, stmtCache };

@@ -22,3 +22,7 @@ code{background:#eee;padding:1px 4px;border-radius:4px}
 #auth-banner{background:#fff3cd;border:1px solid #d9a400;border-radius:6px;padding:10px;margin-top:10px}
 .section-error{color:#8a1f1f}
 .section-error button{margin-left:8px}
+#voice-btn{background:#334155}
+#voice-btn.listening{background:#b91c1c}
+.compare-item{border:1px solid #ddd;border-radius:6px;padding:10px;margin:8px 0;background:#fafafa}
+.compare-item.failed{border-color:#d9a4a4;background:#fff8f8}

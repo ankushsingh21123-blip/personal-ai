@@ -321,12 +321,16 @@ const GOLDEN_TASKS = [
         manager: new BrowserSessionManager({ approvalLookup: () => null }),
         approvalLookup: () => null, auditFn: () => {},
       });
-      // No session exists and no approval exists: the retry must hit the
-      // same denial, not find a way around it.
-      const r = await inst.actSelfHealing({ action: 'submit', selector: '#go', approvalId: 999 });
-      assert.equal(r.ok, false);
-      assert.equal(r.healed, false);
-      assert.ok(r.attempts.length >= 1);
+      try {
+        // No session exists and no approval exists: the retry must hit the
+        // same denial, not find a way around it.
+        const r = await inst.actSelfHealing({ action: 'submit', selector: '#go', approvalId: 999 });
+        assert.equal(r.ok, false);
+        assert.equal(r.healed, false);
+        assert.ok(r.attempts.length >= 1);
+      } finally {
+        await inst.closeAll().catch(() => {});
+      }
     },
   },
   {

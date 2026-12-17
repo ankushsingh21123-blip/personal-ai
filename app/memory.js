@@ -95,6 +95,37 @@ function escapeLike(s) {
   return String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
+// Zero-dependency character 3-gram + word token bag for hybrid fuzzy/semantic
+// similarity, fused with FTS5 BM25 via Reciprocal Rank Fusion (RRF).
+function ngramVector(text) {
+  const clean = String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const counts = new Map();
+  if (!clean) return counts;
+  const words = clean.match(/[\p{L}\p{N}]+/gu) || [];
+  for (const w of words) counts.set(`w:${w}`, (counts.get(`w:${w}`) || 0) + 2);
+  const padded = ` ${clean} `;
+  for (let i = 0; i <= padded.length - 3; i++) {
+    const g = padded.slice(i, i + 3);
+    counts.set(`g:${g}`, (counts.get(`g:${g}`) || 0) + 1);
+  }
+  return counts;
+}
+
+function cosineSim(vecA, vecB) {
+  if (!vecA.size || !vecB.size) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (const [k, v] of vecA) {
+    normA += v * v;
+    const vb = vecB.get(k);
+    if (vb) dot += v * vb;
+  }
+  for (const v of vecB.values()) normB += v * v;
+  if (!normA || !normB) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
 function publicFact(row) {
   return {
     id: row.id,
@@ -165,29 +196,54 @@ function recall({ scope, query = '', limit = 5 } = {}) {
   const q = String(query || '').trim();
   const t = normalizeTopic(q);
   let rows = [];
-  const match = ftsQuery(q);
-  if (match) {
-    rows = all(
+  if (q) {
+    const match = ftsQuery(q);
+    const ftsRows = match ? all(
       `SELECT f.*, bm25(memory_facts_fts) AS rank FROM memory_facts_fts
        JOIN memory_facts f ON f.id = memory_facts_fts.rowid
        WHERE memory_facts_fts MATCH ? AND f.scope = ? AND f.status = 'current'
        ORDER BY CASE WHEN f.topic = ? THEN 0 ELSE 1 END, rank ASC, f.created_at DESC, f.id DESC
        LIMIT ?`,
-      match, s, t, n,
-    );
-  }
-  if (!rows.length && q) {
-    // LIKE fallback: covers short/partial tokens the FTS5 tokenizer
-    // splits differently (e.g. hyphenated words), same scope + status.
+      match, s, t, Math.max(n * 3, 15),
+    ) : [];
     const like = `%${escapeLike(q)}%`;
-    rows = all(
+    const likeRows = all(
       `SELECT * FROM memory_facts WHERE scope = ? AND status = 'current'
        AND (content LIKE ? ESCAPE '\\' OR topic LIKE ? ESCAPE '\\')
        ORDER BY created_at DESC, id DESC LIMIT ?`,
-      s, like, like, n,
+      s, like, like, Math.max(n * 2, 10),
     );
-  }
-  if (!rows.length && !q) {
+    // Recent pool in scope for character 3-gram cosine similarity (catches
+    // minor typos/stems that FTS5 + LIKE miss, strictly within scope).
+    const recentPool = all(
+      `SELECT * FROM memory_facts WHERE scope = ? AND status = 'current'
+       ORDER BY id DESC LIMIT 100`,
+      s,
+    );
+    const qVec = ngramVector(q);
+    const simRanked = recentPool
+      .map(row => ({ row, sim: cosineSim(qVec, ngramVector(`${row.topic} ${row.content}`)) }))
+      .filter(x => x.sim >= 0.14)
+      .sort((a, b) => b.sim - a.sim);
+
+    // Reciprocal Rank Fusion (RRF, k=60) combining FTS5, LIKE, and 3-gram cosine + exact topic boost.
+    const scores = new Map();
+    const byId = new Map();
+    const addRank = (list, weight) => {
+      list.forEach((row, idx) => {
+        byId.set(row.id, row);
+        const boost = (t && row.topic === t) ? 0.5 : 0;
+        scores.set(row.id, (scores.get(row.id) || 0) + weight / (60 + idx + 1) + boost);
+      });
+    };
+    addRank(ftsRows, 1.2);
+    addRank(likeRows, 0.8);
+    addRank(simRanked.map(x => x.row), 1.0);
+    rows = [...scores.entries()]
+      .sort((a, b) => b[1] - a[1] || b[0] - a[0])
+      .slice(0, n)
+      .map(([id]) => byId.get(id));
+  } else {
     rows = all(
       `SELECT * FROM memory_facts WHERE scope = ? AND status = 'current'
        ORDER BY created_at DESC, id DESC LIMIT ?`,

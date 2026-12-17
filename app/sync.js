@@ -10,7 +10,7 @@
 // merge logic is unit-tested with fixtures, and the push/pull endpoints are
 // tested against the live server in tests/phases.test.js.
 'use strict';
-const { all, get, run, deviceId } = require('./db');
+const { withTx, all, get, run, deviceId } = require('./db');
 
 const SYNC_TABLES = ['messages', 'jobs', 'notes', 'approvals'];
 // Columns synced per table (id + these). created_at is kept from the winner.
@@ -43,43 +43,61 @@ function rowToRecord(table, row) {
   return rec;
 }
 
-// Merge incoming records into the local DB. Returns { applied, kept, conflicts }.
-// `incoming` shape: { messages: [rec...], jobs: [...], notes: [...], approvals: [...] }.
-// Records are validated (integer id, string fields) — malformed records are
-// skipped and reported, never trusted.
+const REQUIRED_TEXT = {
+  messages: ['role', 'content'],
+  jobs: ['task', 'status'],
+  notes: ['title', 'body'],
+  approvals: ['action', 'details', 'status'],
+};
+
+function validSyncRecord(table, rec) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
+  if (!Number.isInteger(rec.id) || rec.id < 1) return false;
+  for (const col of REQUIRED_TEXT[table] || []) {
+    if (typeof rec[col] !== 'string' || rec[col].length === 0 || rec[col].length > 20000) return false;
+  }
+  if (rec.created_at !== undefined && rec.created_at !== null && typeof rec.created_at !== 'string') return false;
+  return true;
+}
+
+// Merge incoming records into the local DB atomically (M-22). Returns { applied, kept, conflicts, skipped }.
 function mergeIncoming(incoming, fromDeviceId) {
   const result = { applied: 0, kept: 0, conflicts: [], skipped: 0 };
-  for (const table of SYNC_TABLES) {
-    const records = incoming?.[table];
-    if (!Array.isArray(records)) continue;
-    for (const rec of records) {
-      if (!rec || !Number.isInteger(rec.id) || rec.id < 1) { result.skipped++; continue; }
-      const local = get(`SELECT * FROM ${table} WHERE id = ?`, rec.id);
-      if (!local) {
-        const cols = ['id', 'device_id', 'updated_at', ...SYNC_COLUMNS[table]];
-        const placeholders = cols.map(() => '?').join(', ');
-        const vals = cols.map(c => (c === 'id' ? rec.id : (c === 'device_id' ? (rec.device_id || fromDeviceId || null) : (rec[c] ?? null))));
-        run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`, ...vals);
-        result.applied++;
-        continue;
-      }
-      const verdict = compareRecords(local, rec, SYNC_COLUMNS[table]);
-      if (verdict === 'incoming') {
-        const sets = SYNC_COLUMNS[table].map(c => `${c} = ?`).join(', ');
-        run(`UPDATE ${table} SET ${sets}, device_id = ?, updated_at = ? WHERE id = ?`,
-          ...SYNC_COLUMNS[table].map(c => rec[c] ?? null), rec.device_id || fromDeviceId || null, rec.updated_at || rec.created_at || null, rec.id);
-        result.applied++;
-      } else if (verdict === 'conflict') {
-        run('INSERT INTO sync_conflicts (table_name, record_id, local_json, incoming_json, device_id) VALUES (?, ?, ?, ?, ?)',
-          table, rec.id, JSON.stringify(rowToRecord(table, local)), JSON.stringify(rec), String(fromDeviceId || rec.device_id || 'unknown').slice(0, 100));
-        result.conflicts.push({ table, id: rec.id });
-        result.kept++;
-      } else {
-        result.kept++;
+  return withTx(() => {
+    for (const table of SYNC_TABLES) {
+      const records = incoming?.[table];
+      if (!Array.isArray(records)) continue;
+      for (const rec of records) {
+        if (!validSyncRecord(table, rec)) { result.skipped++; continue; }
+        const createdAt = rec.created_at || rec.updated_at || new Date().toISOString().replace('T', ' ').slice(0, 19);
+        const normalized = { ...rec, created_at: createdAt, updated_at: rec.updated_at || createdAt };
+        const local = get(`SELECT * FROM ${table} WHERE id = ?`, normalized.id);
+        if (!local) {
+          const cols = ['id', 'device_id', 'updated_at', ...SYNC_COLUMNS[table]];
+          const placeholders = cols.map(() => '?').join(', ');
+          const vals = cols.map(c => (c === 'id' ? normalized.id : (c === 'device_id' ? (normalized.device_id || fromDeviceId || null) : (normalized[c] ?? null))));
+          run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`, ...vals);
+          result.applied++;
+          continue;
+        }
+        const verdict = compareRecords(local, normalized, SYNC_COLUMNS[table]);
+        if (verdict === 'incoming') {
+          const sets = SYNC_COLUMNS[table].map(c => `${c} = ?`).join(', ');
+          run(`UPDATE ${table} SET ${sets}, device_id = ?, updated_at = ? WHERE id = ?`,
+            ...SYNC_COLUMNS[table].map(c => normalized[c] ?? null), normalized.device_id || fromDeviceId || null, normalized.updated_at, normalized.id);
+          result.applied++;
+        } else if (verdict === 'conflict') {
+          run('INSERT INTO sync_conflicts (table_name, record_id, local_json, incoming_json, device_id) VALUES (?, ?, ?, ?, ?)',
+            table, normalized.id, JSON.stringify(rowToRecord(table, local)), JSON.stringify(normalized), String(fromDeviceId || normalized.device_id || 'unknown').slice(0, 100));
+          result.conflicts.push({ table, id: normalized.id });
+          result.kept++;
+        } else {
+          result.kept++;
+        }
       }
     }
-  }
-  return result;
+    return result;
+  });
 }
 
 // Records changed since `since` (ISO datetime, or null for everything).

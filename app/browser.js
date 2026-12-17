@@ -93,14 +93,62 @@ function pageUrl(page, agent) {
   return agent ? agent.currentUrl : null;
 }
 
-function launchOptions() {
-  const opts = { headless: true, args: ['--no-sandbox'] };
+function resolveChromiumExecutable(pw) {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const envExe = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  if (envExe && fs.existsSync(envExe)) return envExe;
+  try {
+    const exact = pw.chromium.executablePath();
+    if (exact && fs.existsSync(exact)) return exact;
+  } catch {}
+  const cacheRoot = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'ms-playwright')
+    : path.join(os.homedir(), '.cache', 'ms-playwright');
+  try {
+    if (fs.existsSync(cacheRoot)) {
+      const dirs = fs.readdirSync(cacheRoot)
+        .filter((d) => /^chromium-\d+$/.test(d))
+        .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
+      for (const d of dirs) {
+        const candidates = process.platform === 'win32'
+          ? [path.join(cacheRoot, d, 'chrome-win64', 'chrome.exe'), path.join(cacheRoot, d, 'chrome-win', 'chrome.exe')]
+          : [path.join(cacheRoot, d, 'chrome-linux', 'chrome'), path.join(cacheRoot, d, 'chrome-linux64', 'chrome')];
+        for (const c of candidates) {
+          if (fs.existsSync(c)) return c;
+        }
+      }
+    }
+  } catch {}
+  const systemCandidates = process.platform === 'win32'
+    ? [
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      ]
+    : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+  for (const c of systemCandidates) {
+    try { if (fs.existsSync(c)) return c; } catch {}
+  }
+  return null;
+}
+
+function launchOptions(extra = {}) {
+  const opts = { headless: extra.headed ? false : true, args: ['--no-sandbox'] };
+  const cap = capability();
+  if (cap.executablePath) opts.executablePath = cap.executablePath;
   // Honour the standard proxy env vars (this VM's egress proxy, corporate
   // proxies on the laptop). Read at launch time, never logged.
   const proxyServer = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
   if (proxyServer) {
-    opts.proxy = { server: proxyServer };
-    if (process.env.NO_PROXY) opts.proxy.bypass = process.env.NO_PROXY;
+    const loopbackBypass = ['127.0.0.1', 'localhost', '::1'];
+    const envBypass = String(process.env.NO_PROXY || '').split(',').map(s => s.trim()).filter(Boolean);
+    opts.proxy = {
+      server: proxyServer,
+      bypass: [...new Set([...loopbackBypass, ...envBypass])].join(','),
+    };
   }
   return opts;
 }
@@ -109,10 +157,8 @@ function capability() {
   let pw = null;
   try { pw = require('playwright'); } catch { /* not installed */ }
   if (!pw) return { available: false, package: false, executable: false, reason: 'playwright package not installed — run: npm install playwright && npx playwright install chromium' };
-  let exe = null;
-  try { exe = pw.chromium.executablePath(); } catch (e) { return { available: false, package: true, executable: false, reason: `browser binary not installed: ${String(e.message).slice(0, 200)} — run: npx playwright install chromium` }; }
-  const fs = require('fs');
-  if (!exe || !fs.existsSync(exe)) return { available: false, package: true, executable: false, reason: 'browser binary not found at the Playwright path — run: npx playwright install chromium' };
+  const exe = resolveChromiumExecutable(pw);
+  if (!exe) return { available: false, package: true, executable: false, reason: 'browser binary not found at the Playwright path — run: npx playwright install chromium' };
   return { available: true, package: true, executable: true, executablePath: exe, reason: null };
 }
 
@@ -289,4 +335,4 @@ class BrowserAgent {
   }
 }
 
-module.exports = { BrowserAgent, capability, validateAction, validateUrl, BROWSER_ACTIONS };
+module.exports = { BrowserAgent, capability, launchOptions, validateAction, validateUrl, BROWSER_ACTIONS };

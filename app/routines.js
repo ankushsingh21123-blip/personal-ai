@@ -114,14 +114,19 @@ function createRoutine({ name, schedule, task, scope, approval_rule, missed_poli
   return getRoutine(Number(r.lastInsertRowid));
 }
 
+function parseScheduleJson(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  try { return JSON.parse(raw); } catch { return { invalid: true, raw: String(raw || '').slice(0, 120) }; }
+}
+
 function getRoutine(id) {
   const row = get('SELECT * FROM routines WHERE id = ?', id);
   if (!row) return null;
-  return { ...row, schedule: JSON.parse(row.schedule), enabled: !!row.enabled, running: !!row.running };
+  return { ...row, schedule: parseScheduleJson(row.schedule), enabled: !!row.enabled, running: !!row.running };
 }
 
 function listRoutines() {
-  return all('SELECT * FROM routines ORDER BY id DESC').map(r => ({ ...r, schedule: JSON.parse(r.schedule), enabled: !!r.enabled, running: !!r.running }));
+  return all('SELECT * FROM routines ORDER BY id DESC').map(r => ({ ...r, schedule: parseScheduleJson(r.schedule), enabled: !!r.enabled, running: !!r.running }));
 }
 
 function setEnabled(id, enabled) {
@@ -137,9 +142,18 @@ function deleteRoutine(id) {
 }
 
 // Routines arrive with schedule as a JSON string (raw DB row) or a parsed
-// object (getRoutine / tick) — normalise before computing the next run.
+// object (getRoutine / tick) — normalise defensively so corrupt rows never brick ticks (M-30).
 function scheduleOf(routine) {
-  return typeof routine.schedule === 'string' ? JSON.parse(routine.schedule) : routine.schedule;
+  return parseScheduleJson(routine.schedule);
+}
+function safeNextRunSql(routine, now) {
+  try {
+    const sched = scheduleOf(routine);
+    if (!sched || sched.invalid) return null;
+    return toSqlDate(nextRunAfter(sched, now));
+  } catch {
+    return null;
+  }
 }
 function acquireLock(id) {
   const r = run('UPDATE routines SET running = 1, updated_at = datetime(\'now\') WHERE id = ? AND running = 0', id);
@@ -188,8 +202,7 @@ async function runRoutine(routine, runner, opts = {}) {
     recordRun(routine.id, 'failed', evidence);
     return { status: 'failed', evidence };
   } finally {
-    const next = nextRunAfter(scheduleOf(routine), now);
-    releaseLock(routine.id, toSqlDate(next), toSqlDate(now));
+    releaseLock(routine.id, safeNextRunSql(routine, now), toSqlDate(now));
   }
 }
 
@@ -206,24 +219,32 @@ async function tick(runner, opts = {}) {
      ORDER BY next_run_at ASC`, toSqlDate(now));
   const results = [];
   for (const row of due) {
-    const routine = { ...row, schedule: JSON.parse(row.schedule) };
-    if (routine.missed_policy === 'mark_missed' && opts.markMissedOlderThanMs) {
-      const dueAt = new Date(row.next_run_at.replace(' ', 'T') + 'Z').getTime();
-      if (now.getTime() - dueAt > opts.markMissedOlderThanMs) {
-        if (acquireLock(routine.id)) {
-          try {
-            recordRun(routine.id, 'missed', { due_at: row.next_run_at, reason: 'device was offline/past due; missed_policy=mark_missed' });
-          } finally {
-            const next = nextRunAfter(scheduleOf(routine), now);
-            releaseLock(routine.id, toSqlDate(next), toSqlDate(now));
-          }
-        }
-        results.push({ routine_id: routine.id, status: 'missed' });
+    try {
+      const routine = { ...row, schedule: parseScheduleJson(row.schedule) };
+      if (routine.schedule?.invalid) {
+        recordRun(routine.id, 'failed', { error: 'corrupt routine schedule JSON' });
+        results.push({ routine_id: routine.id, status: 'failed' });
         continue;
       }
+      if (routine.missed_policy === 'mark_missed' && opts.markMissedOlderThanMs) {
+        const dueAt = new Date(row.next_run_at.replace(' ', 'T') + 'Z').getTime();
+        if (now.getTime() - dueAt > opts.markMissedOlderThanMs) {
+          if (acquireLock(routine.id)) {
+            try {
+              recordRun(routine.id, 'missed', { due_at: row.next_run_at, reason: 'device was offline/past due; missed_policy=mark_missed' });
+            } finally {
+              releaseLock(routine.id, safeNextRunSql(routine, now), toSqlDate(now));
+            }
+          }
+          results.push({ routine_id: routine.id, status: 'missed' });
+          continue;
+        }
+      }
+      const r = await runRoutine(routine, runner, opts);
+      results.push({ routine_id: routine.id, status: r.status });
+    } catch (e) {
+      results.push({ routine_id: row.id, status: 'failed', error: String(e?.message || e).slice(0, 200) });
     }
-    const r = await runRoutine(routine, runner, opts);
-    results.push({ routine_id: routine.id, status: r.status });
   }
   return { ran: results.length, skipped_frozen: false, results };
 }

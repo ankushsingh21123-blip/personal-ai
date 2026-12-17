@@ -89,12 +89,12 @@ const ALLOWED_COMMANDS = {
   // without the live server, so live tests failed misleadingly. The
   // sanctioned path is the run_tests tool, which runs tests/run-tests.sh
   // on its own port and parses the real pass/fail counts.
-  date: ['date'],
-  pwd: ['pwd'],
-  'node --version': ['node', '--version'],
+  date: process.platform === 'win32' ? [process.execPath, '-e', 'console.log(new Date().toString())'] : ['date'],
+  pwd: process.platform === 'win32' ? [process.execPath, '-e', 'console.log(process.cwd())'] : ['pwd'],
+  'node --version': [process.execPath, '--version'],
   'git status': ['git', 'status', '--short'],
   'git diff --stat': ['git', 'diff', '--stat'],
-  uptime: ['uptime'],
+  uptime: process.platform === 'win32' ? [process.execPath, '-e', 'console.log(Math.floor(require("os").uptime()) + "s")'] : ['uptime'],
 };
 
 function runCommand(name) {

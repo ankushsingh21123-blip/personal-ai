@@ -29,11 +29,12 @@
 'use strict';
 const { audit } = require('./tools');
 const { assertNotFrozen, isFrozen } = require('./freeze');
-const { BrowserSessionManager, SESSION_ACTIONS } = require('./browser-session');
+const { BrowserSessionManager, SESSION_ACTIONS, validateAction: validateSessionAction } = require('./browser-session');
+const { validateUrl } = require('./browser');
 const { probeEnvironment, CdpInput } = require('./desktop-input');
-const { groundWithFallback } = require('./grounding');
+const { groundWithFallback, groundFromSnapshot } = require('./grounding');
 
-const DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_type', 'desktop_key', 'desktop_screenshot', 'desktop_probe']);
+const DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_type', 'desktop_key', 'desktop_screenshot', 'desktop_probe', 'desktop_uia']);
 // Facade-only actions: implemented in ComputerUse, not in the session.
 const FACADE_ACTIONS = new Set(['grounded_click']);
 const COMPUTER_ACTIONS = new Set([...SESSION_ACTIONS, ...DESKTOP_ACTIONS, ...FACADE_ACTIONS]);
@@ -89,9 +90,67 @@ class ComputerUse {
     return input;
   }
 
+  async dryRun(args = {}) {
+    assertNotFrozen();
+    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('computer_use needs an action object');
+    if (!COMPUTER_ACTIONS.has(args.action)) throw new Error(`unknown computer_use action: ${String(args.action)}`);
+    const sessionId = args.session === undefined ? 'default' : args.session;
+    const t0 = Date.now();
+
+    if (args.action === 'grounded_click') {
+      if (typeof args.task !== 'string' || !args.task.trim() || args.task.length > 500) {
+        throw new Error('grounded_click needs task, 1..500 chars — plain words for the element to click');
+      }
+      if (Array.isArray(args.snapshotEntries)) {
+        const g = groundFromSnapshot(args.task, args.snapshotEntries, args.viewport);
+        this.auditFn('computer.dry_run', { session: sessionId, action: 'grounded_click', grounder: g.grounder }, true, `dry_run grounded_click via ${g.grounder}`);
+        return { ok: true, dryRun: true, session: sessionId, action: 'grounded_click', wouldAct: g, ms: Date.now() - t0 };
+      }
+      const existing = this.manager?.sessions?.get?.(sessionId);
+      if (existing && !existing.closed && existing.tabs.length > 0) {
+        const snap = await existing.act({ action: 'snapshot', fresh: false });
+        const shot = await existing.act({ action: 'screenshot' });
+        const grounded = await groundWithFallback(args.task, shot.imageBase64, {
+          snapshotEntries: snap.entries || [], preferDom: !!args.preferDom, only: args.only,
+        });
+        this.auditFn('computer.dry_run', { session: sessionId, action: 'grounded_click', grounder: grounded.grounder }, true, `dry_run grounded_click via ${grounded.grounder}`);
+        return { ok: true, dryRun: true, session: sessionId, action: 'grounded_click', wouldAct: grounded, ms: Date.now() - t0 };
+      }
+      this.auditFn('computer.dry_run', { session: sessionId, action: 'grounded_click' }, true, 'dry_run grounded_click validated (no open tab yet)');
+      return { ok: true, dryRun: true, session: sessionId, action: 'grounded_click', wouldGround: args.task.slice(0, 120), needsOpenSession: true, ms: Date.now() - t0 };
+    }
+
+    if (DESKTOP_ACTIONS.has(args.action)) {
+      const validated = validateDesktopAction(args);
+      this.auditFn('computer.dry_run', { session: sessionId, action: validated.action }, true, `dry_run ${validated.action} validated`);
+      return { ok: true, dryRun: true, session: sessionId, wouldAct: validated, ms: Date.now() - t0 };
+    }
+
+    const validated = validateSessionAction(args);
+    if (validated.action === 'navigate' || (validated.action === 'new_tab' && validated.url !== undefined)) {
+      if (args.allowLoopback) {
+        let u;
+        try { u = new URL(validated.url); } catch { throw new Error('navigate needs a valid URL'); }
+        if (!['https:', 'http:', 'data:', 'about:'].includes(u.protocol)) throw new Error('navigate needs an http(s), data:, or about: URL');
+        if (u.protocol === 'http:' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(u.hostname)) throw new Error('denied: loopback sessions allow http only for 127.0.0.1/localhost');
+      } else {
+        validateUrl(validated.url);
+      }
+    }
+    if (validated.action === 'submit' || validated.action === 'set_files' || (validated.action === 'click' && validated.expectDownload)) {
+      const row = this.approvalLookup ? this.approvalLookup(validated.approvalId) : null;
+      if (!row || row.status !== 'approved') {
+        throw new Error(`denied: approval ${validated.approvalId} not found or not approved — ${validated.action} refused`);
+      }
+    }
+    this.auditFn('computer.dry_run', { session: sessionId, action: validated.action }, true, `dry_run ${validated.action} validated`);
+    return { ok: true, dryRun: true, session: sessionId, wouldAct: validated, ms: Date.now() - t0 };
+  }
+
   async act(args = {}) {
     assertNotFrozen();
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('computer_use needs an action object');
+    if (args.dryRun === true) return this.dryRun(args);
     if (!COMPUTER_ACTIONS.has(args.action)) throw new Error(`unknown computer_use action: ${String(args.action)}`);
     const sessionId = args.session === undefined ? 'default' : args.session;
     let result;
@@ -110,6 +169,10 @@ class ComputerUse {
       const a = validateDesktopAction(args);
       if (a.action === 'desktop_probe') {
         result = { ok: true, ...probeEnvironment() };
+      } else if (a.action === 'desktop_uia') {
+        const { DesktopAgentClient } = require('./desktop');
+        const client = new DesktopAgentClient({});
+        result = await client.uiaSnapshot();
       } else {
         const input = await this._cdpInput(sessionId);
         if (a.action === 'desktop_click') {
@@ -260,6 +323,7 @@ class ComputerUse {
     const deadline = clock() + budgetMs;
     const sessionId = opts.session === undefined ? 'default' : opts.session;
     const selfHeal = !!opts.selfHeal;
+    const dryRun = !!opts.dryRun;
     const results = [];
     const timings = () => {
       const msList = results.map((r) => r.ms || 0);
@@ -277,7 +341,9 @@ class ComputerUse {
       const step = steps[i];
       let out;
       try {
-        out = await this.act({ ...step, session: sessionId });
+        out = dryRun
+          ? await this.dryRun({ ...step, session: sessionId, allowLoopback: !!opts.allowLoopback })
+          : await this.act({ ...step, session: sessionId });
       } catch (e) {
         if (selfHeal) {
           const healed = await this.actSelfHealing(step, { session: sessionId }, { ok: false, error: String(e.message).slice(0, 300), ms: clock() - t0 });
@@ -305,7 +371,12 @@ class ComputerUse {
       }
       if (isFrozen()) return { done: false, stopReason: 'frozen mid-flow', steps: results, timings: timings(), elapsedMs: clock() - (deadline - budgetMs) };
     }
-    return { done: true, stopReason: 'all steps passed verification', steps: results, timings: timings(), elapsedMs: clock() - (deadline - budgetMs) };
+    return {
+      done: true,
+      ...(dryRun ? { dryRun: true } : {}),
+      stopReason: dryRun ? 'dry-run: all steps validated without executing' : 'all steps passed verification',
+      steps: results, timings: timings(), elapsedMs: clock() - (deadline - budgetMs),
+    };
   }
 
   async closeSession(sessionId) {
