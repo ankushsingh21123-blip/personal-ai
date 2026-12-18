@@ -985,9 +985,19 @@ app.use((err, req, res, next) => {
 // --- scheduler: routines tick + outbox drain, every 60s ----------------------
 // No-ops when there are no routines and an empty outbox. Disabled with
 // DISABLE_SCHEDULER=1 (tests / debugging). Both respect freeze.
+function recoverInterruptedWorkers() {
+  try {
+    const count = subagents.recoverStaleSubagentRuns();
+    if (count) console.warn(`[personal-ai] recovered ${count} interrupted worker runs`);
+  } catch (e) {
+    console.error('[personal-ai] worker recovery failed:', e.code || 'database error');
+  }
+}
+recoverInterruptedWorkers();
 let schedulerTimer = null;
 if (process.env.DISABLE_SCHEDULER !== '1') {
   schedulerTimer = setInterval(async () => {
+    recoverInterruptedWorkers();
     try { await routines.tick(routineRunner); } catch (e) { console.error('[personal-ai] routine tick failed:', e.message); }
     try { await queue.drain(defaultOutboxWorker, { limit: 10 }); } catch (e) { console.error('[personal-ai] queue drain failed:', e.message); }
   }, 60000);

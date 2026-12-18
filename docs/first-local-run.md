@@ -1,12 +1,14 @@
 # Run Piplet locally on Windows
 
-Use a fresh checkout of the `piplet-worker-lifecycle` branch and a new PowerShell window. Choose Node **24.22.1 or later in the 24.x line**. Start at the repository root with no provider credentials configured. Installing dependencies needs npm registry access unless everything is cached.
+Use a fresh checkout of the `main` branch and a new PowerShell window. Choose Node **24.22.1 or later in the 24.x line**. Start at the repository root with no provider credentials configured. Installing dependencies needs npm registry access unless everything is cached.
 
 ```powershell
 Set-Location app
 node --version
 npm.cmd ci
 ```
+
+For an optional check before first startup, run `npm.cmd run test:workers` with Chrome or Playwright Chromium installed. This check needs a clean checkout without a local token file.
 
 After installation, you can disconnect from the internet. For this session, use an empty workspace and a separate SQLite file.
 

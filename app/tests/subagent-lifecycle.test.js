@@ -4,13 +4,110 @@ const assert = require('node:assert/strict');
 process.env.PIPLET_DB_PATH = ':memory:';
 const { db, get } = require('../db');
 const { setFrozen } = require('../freeze');
-const { runSubagentWorkflow, getSubagentRun } = require('../subagents');
+const { runSubagentWorkflow, getSubagentRun, recoverStaleSubagentRuns } = require('../subagents');
 
 const task = { role: 'reader', toolCalls: [{ tool: 'list_files' }] };
 function saved(goal) {
   return getSubagentRun(get('SELECT id FROM subagent_runs WHERE goal = ?', goal).id);
 }
 afterEach(() => setFrozen(false));
+
+test('real startup recovers an interrupted process and preserves another live process', () => {
+  const { spawnSync } = require('node:child_process');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'piplet-restart-'));
+  const file = path.join(dir, 'runs.db');
+  const start = code => {
+    const result = spawnSync(process.execPath, ['-e', code], {
+      cwd: path.join(__dirname, '..'), encoding: 'utf8', timeout: 15000,
+      env: { ...process.env, PORT: '0', HOST: '127.0.0.1', WORKSPACE: dir,
+        PIPLET_DB_PATH: file, TELEGRAM_ENABLED: 'no', DISABLE_SCHEDULER: '1',
+        ANKU_TOKEN: require('node:crypto').randomUUID() },
+    });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+  };
+  try {
+    start(`
+      const { run } = require('./db');
+      require('./subagents').runSubagentWorkflow('interrupted', {
+        tasks: [{role:'reader',toolCalls:[{tool:'list_files'}]}],
+        toolFn() {
+          run("UPDATE subagent_runs SET created_at=datetime('now','-20 minutes')");
+          run("INSERT INTO subagent_runs(id,goal,created_at) VALUES ('other','live',datetime('now','-20 minutes'))");
+          run("INSERT INTO settings(key,value) VALUES ('subagent-owner:other',?)", String(process.ppid));
+          process.exit(0);
+        }
+      });
+    `);
+    start(`
+      const { server } = require('./server');
+      const { get } = require('./db');
+      const assert = require('node:assert/strict');
+      server.once('listening', () => {
+        server.close();
+        assert.equal(get("SELECT status FROM subagent_runs WHERE goal='interrupted'").status, 'failed');
+        assert.equal(get('SELECT status FROM subagent_tasks').status, 'failed');
+        assert.equal(get("SELECT status FROM subagent_runs WHERE id='other'").status, 'running');
+      });
+    `);
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(file + suffix, { force: true });
+    if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
+  }
+});
+
+test('recovery is atomic, age-gated and leaves completed tasks and live owners alone', async () => {
+  const pending = Promise.withResolvers();
+  const live = runSubagentWorkflow('active', { tasks: [task], toolFn: () => pending.promise });
+  try {
+    db.exec(`
+      UPDATE subagent_runs SET created_at=datetime('now','-30 minutes') WHERE goal='active';
+      INSERT INTO subagent_runs(id,goal,created_at) VALUES
+        ('old','old',datetime('now','-11 minutes')), ('young','young',datetime('now','-9 minutes'));
+      INSERT INTO subagent_tasks(run_id,role,instruction,status) VALUES
+        ('old','first','a','done'),('old','second','b','running'),('young','third','c','running');
+      CREATE TEMP TRIGGER fail_recovery BEFORE UPDATE ON subagent_runs
+        WHEN OLD.id='old' BEGIN SELECT RAISE(ABORT, 'fixture recovery'); END;
+    `);
+    try {
+      assert.throws(() => recoverStaleSubagentRuns(), /fixture recovery/);
+      assert.equal(saved('old').tasks[1].status, 'running');
+    } finally { db.exec('DROP TRIGGER fail_recovery'); }
+    assert.equal(recoverStaleSubagentRuns(), 1);
+    assert.equal(recoverStaleSubagentRuns(), 0);
+    assert.deepEqual(saved('old').tasks.map(t => t.status), ['done', 'failed']);
+    assert.ok(saved('old').finished_at && saved('old').tasks[1].finished_at);
+    assert.equal(saved('young').status, 'running');
+    assert.equal(saved('active').status, 'running');
+  } finally { pending.resolve({}); await live; }
+  assert.equal(saved('active').status, 'done');
+});
+
+test('if finalization and cleanup both fail, recovery can close the abandoned run', async () => {
+  db.exec("CREATE TEMP TRIGGER fail_writes BEFORE UPDATE ON subagent_runs WHEN OLD.goal='retry-save' BEGIN SELECT RAISE(ABORT, 'blocked update'); END");
+  try {
+    await assert.rejects(runSubagentWorkflow('retry-save', { tasks: [task], toolFn: () => ({}) }), /blocked update/);
+  } finally { db.exec('DROP TRIGGER fail_writes'); }
+  assert.equal(saved('retry-save').status, 'running');
+  db.exec("UPDATE subagent_runs SET created_at=datetime('now','-11 minutes') WHERE goal='retry-save'");
+  assert.equal(recoverStaleSubagentRuns(), 1);
+  assert.equal(saved('retry-save').status, 'failed');
+  assert.equal(saved('retry-save').tasks[0].status, 'failed');
+});
+
+test('the real audit writer reports a failed insert without rejecting a completed run', t => {
+  const { auditFailures } = require('../audit');
+  const count = auditFailures();
+  const log = t.mock.method(console, 'error', () => {});
+  db.exec("CREATE TEMP TRIGGER fail_log BEFORE INSERT ON audit_log WHEN NEW.tool='subagents.run' BEGIN SELECT RAISE(ABORT, 'audit fixture'); END");
+  return runSubagentWorkflow('logged', { tasks: [task], toolFn: () => ({}) }).then(out => {
+    assert.equal(out.status, 'done');
+    assert.equal(saved('logged').status, 'done');
+    assert.equal(auditFailures(), count + 1);
+    assert.match(log.mock.calls.at(-1).arguments[0], /audit fixture/);
+  }).finally(() => db.exec('DROP TRIGGER fail_log'));
+});
 
 test('a failed task insert leaves no partial workflow', async () => {
   db.exec("CREATE TEMP TRIGGER stop_insert BEFORE INSERT ON subagent_tasks WHEN NEW.role='stop' BEGIN SELECT RAISE(ABORT, 'fixture insert'); END");

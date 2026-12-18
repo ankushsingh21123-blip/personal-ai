@@ -43,7 +43,7 @@ Built by [Ankush Singh](https://github.com/ankushsingh21123-blip), a computer sc
 ## Quick start (laptop)
 
 ```bash
-git clone --branch piplet-worker-lifecycle https://github.com/ankushsingh21123-blip/personal-ai.git
+git clone https://github.com/ankushsingh21123-blip/personal-ai.git
 cd personal-ai
 bash setup-app.sh            # Linux/macOS/WSL — or .\setup-app.ps1 on Windows
 ```

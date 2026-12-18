@@ -111,3 +111,72 @@ test('mobile form stores one run and restores history after reload', {
   assert.equal(await rows.count(), 1);
   assert.equal(posts, 1);
 });
+
+test('Telugu at 390px: Tab to Run, recover from 503, retry once and reload history', {
+  skip: process.env.PIPLET_WORKER_FIXTURE !== '1',
+}, async t => {
+  const browser = await chromium.launch({
+    channel: existsSync(chromium.executablePath()) ? 'chromium' : 'chrome',
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(8000);
+  const origin = 'http://127.0.0.1:' + Number(process.env.PORT);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const posts = [];
+  const retry = Promise.withResolvers();
+  page.on('response', r => { if (r.status() === 429) errors.push('Rate limited: ' + r.url()); });
+  await page.route('**/*', async route => {
+    const req = route.request();
+    if (new URL(req.url()).origin !== origin) return route.abort();
+    if (req.url() !== origin + '/api/subagents/run') return route.continue();
+    posts.push([req.method(), req.postDataJSON()]);
+    if (posts.length === 1) return route.fulfill({ status: 503, json: { error: 'మళ్లీ ప్రయత్నించండి' } });
+    // Keep the second submission pending during repeated Enter, then let
+    // the real local server execute it and persist its history.
+    await retry.promise;
+    return route.continue();
+  });
+  await page.addInitScript(token => sessionStorage.setItem('anku_token', token), process.env.ANKU_TOKEN);
+  await page.goto(origin);
+  await page.selectOption('#lang-select', 'te');
+  const form = page.locator('#subagent-form');
+  const input = page.locator('#subagent-goal');
+  const submit = form.getByRole('button');
+  const result = page.locator('#subagents-result');
+  const draft = '  ఫైళ్లను చూపించండి  ';
+  assert.equal(await page.locator('html').getAttribute('lang'), 'te');
+  assert.equal(await submit.textContent(), 'సబ్-ఏజెంట్లు నడపండి');
+  assert.ok(await form.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await input.focus();
+  await page.keyboard.insertText(draft);
+  await page.keyboard.press('Tab');
+  assert.ok(await submit.evaluate(el => el === document.activeElement));
+  await page.keyboard.press('Enter');
+  await result.filter({ hasText: 'లోపం: మళ్లీ ప్రయత్నించండి' }).waitFor();
+  assert.ok(await input.evaluate(el => el === document.activeElement), 'focus returns to the draft');
+  assert.equal(await input.inputValue(), draft);
+  assert.equal(await input.getAttribute('aria-label'), 'సబ్-ఏజెంట్ల లక్ష్యం');
+  assert.notEqual(await input.getAttribute('aria-invalid'), 'true');
+  assert.ok(await submit.isEnabled());
+  assert.equal(await form.getAttribute('aria-busy'), null);
+  try {
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Enter');
+    assert.equal(await result.textContent(), 'సబ్-ఏజెంట్లు నడుస్తున్నాయి…');
+    assert.equal(await form.getAttribute('aria-busy'), 'true');
+    assert.ok(await submit.isDisabled());
+  } finally { retry.resolve(); }
+  await result.filter({ hasText: '3/3' }).waitFor();
+  assert.equal(await input.inputValue(), '');
+  assert.ok(await submit.isEnabled());
+  assert.equal(await form.getAttribute('aria-busy'), null);
+  await page.reload();
+  const rows = page.locator('#subagents-list li').filter({ hasText: draft.trim() });
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 1);
+  assert.equal(await page.locator('#lang-select').inputValue(), 'te');
+  assert.deepEqual(posts, Array(2).fill(['POST', { goal: draft.trim() }]));
+  assert.deepEqual(errors, []);
+});

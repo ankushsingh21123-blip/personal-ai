@@ -20,6 +20,47 @@ const memory = require('./memory');
 const brain = require('./brain');
 
 const MAX_WORKERS = 4;
+// The DB is device-local. Record the owning process in existing, unsynced
+// settings alongside each active run. Only the owner removes its marker
+// during normal finalization. Older releases have no marker.
+const activeRuns = new Set();
+const ownerKey = id => 'subagent-owner:' + id;
+
+function hasLiveOwner(id, owner) {
+  if (activeRuns.has(id)) return true;
+  if (owner == null) return false;
+  const pid = Number(owner);
+  if (!Number.isSafeInteger(pid) || pid < 1) return true;
+  if (pid === process.pid) return false; // Same process, no longer in flight.
+  try {
+    process.kill(pid, 0); // Probe existence without sending a signal.
+    return true;
+  } catch (e) {
+    return e.code !== 'ESRCH'; // Unknown or inaccessible is not proof of exit.
+  }
+}
+
+function recoverStaleSubagentRuns() {
+  // Five times the maximum worker deadline. Leave recent runs alone even
+  // on restart and let the next scheduler sweep pick them up.
+  return withTx(() => {
+    const stale = all(`SELECT r.id, s.value AS owner FROM subagent_runs r
+      LEFT JOIN settings s ON s.key = 'subagent-owner:' || r.id
+      WHERE r.status = 'running' AND r.created_at < datetime('now','-10 minutes')`);
+    let recovered = 0;
+    const error = 'Interrupted before completion. Run again to retry.';
+    for (const { id, owner } of stale) {
+      if (hasLiveOwner(id, owner)) continue;
+      run(`UPDATE subagent_tasks SET status = 'failed', output_json = ?, finished_at = datetime('now')
+           WHERE run_id = ? AND status IN ('pending','running')`, JSON.stringify({ error }), id);
+      run(`UPDATE subagent_runs SET status = 'failed', summary = ?, finished_at = datetime('now')
+           WHERE id = ? AND status = 'running'`, error, id);
+      run('DELETE FROM settings WHERE key = ?', ownerKey(id));
+      recovered++;
+    }
+    return recovered;
+  });
+}
 const READ_ONLY_TOOLS = new Set([
   'list_files', 'read_file', 'file_info', 'search_files',
   'search_notes', 'recall_memory', 'recent_activity', 'list_routines',
@@ -159,6 +200,7 @@ async function runSubagentWorkflow(goal, opts = {}) {
       runId, cleanGoal, scope, sanitizeJson(blackboard),
     );
 
+    run('INSERT INTO settings(key, value) VALUES (?, ?)', ownerKey(runId), String(process.pid));
     return specs.map((s) => {
       const r = run(
         `INSERT INTO subagent_tasks (run_id, role, instruction, status) VALUES (?, ?, ?, 'running')`,
@@ -177,6 +219,7 @@ async function runSubagentWorkflow(goal, opts = {}) {
 
   const tasksOut = [];
   let result;
+  activeRuns.add(runId);
   try {
     const workerOutcomes = await brain.withDeadline(
       Promise.allSettled(specs.map((spec) => runWorker(spec, { goal: cleanGoal, blackboard }, deps))),
@@ -185,6 +228,9 @@ async function runSubagentWorkflow(goal, opts = {}) {
     );
     assertNotFrozen();
     result = withTx(() => {
+      if (get('SELECT status FROM subagent_runs WHERE id = ?', runId)?.status !== 'running') {
+        throw new Error('Subagent run is no longer active');
+      }
       for (let i = 0; i < specs.length; i++) {
         const settled = workerOutcomes[i];
         const taskId = taskIds[i];
@@ -214,6 +260,7 @@ async function runSubagentWorkflow(goal, opts = {}) {
         `UPDATE subagent_runs SET status = ?, blackboard_json = ?, summary = ?, total_ms = ?, finished_at = datetime('now') WHERE id = ?`,
         okC > 0 ? 'done' : 'failed', sanitizeJson(blackboard), sumText, totMs, runId,
       );
+      run('DELETE FROM settings WHERE key = ?', ownerKey(runId));
       return { okCount: okC, summary: sumText, totalMs: totMs };
     });
   } catch (e) {
@@ -226,8 +273,11 @@ async function runSubagentWorkflow(goal, opts = {}) {
            WHERE run_id = ? AND status = 'running'`, JSON.stringify({ error: msg }), runId);
       run(`UPDATE subagent_runs SET status = 'failed', summary = ?, total_ms = ?, finished_at = datetime('now')
            WHERE id = ? AND status = 'running'`, msg, Date.now() - t0, runId);
+      run('DELETE FROM settings WHERE key = ?', ownerKey(runId));
     });
     throw e;
+  } finally {
+    activeRuns.delete(runId);
   }
 
   const { okCount, summary, totalMs } = result;
@@ -267,6 +317,7 @@ function listSubagentRuns(limit = 20) {
 }
 
 module.exports = {
+  recoverStaleSubagentRuns,
   runSubagentWorkflow,
   getSubagentRun,
   listSubagentRuns,

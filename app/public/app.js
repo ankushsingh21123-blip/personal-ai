@@ -17,6 +17,7 @@ function applyLang() {
   document.documentElement.lang = lang;
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll('[data-i18n-ph]').forEach(el => { el.placeholder = t(el.dataset.i18nPh); });
+  document.querySelectorAll('[data-i18n-label]').forEach(el => { el.setAttribute('aria-label', t(el.dataset.i18nLabel)); });
   const sel = document.getElementById('lang-select');
   if (sel) sel.value = lang;
 }
@@ -432,6 +433,9 @@ document.getElementById('subagent-form').addEventListener('submit', async e => {
   const submitted = goalEl.value;
   const goal = submitted.trim();
   if (!goal) return;
+  // Disabling a focused button drops keyboard focus. Move it before the
+  // request so a delayed failure never steals focus from another control.
+  if (document.activeElement === submit) goalEl.focus();
   submit.disabled = true;
   form.setAttribute('aria-busy', 'true');
   try {

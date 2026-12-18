@@ -12,6 +12,8 @@ async function main() {
   if (fs.existsSync('.env.local')) throw Error('Run this check in a clean checkout without .env.local');
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'piplet-check-'));
   Object.assign(process.env, { HOST: '127.0.0.1', PORT: '0', DISABLE_SCHEDULER: '1', TELEGRAM_ENABLED: 'no',
+    // Several page reloads and API suites share one loopback IP.
+    RATE_LIMIT_PER_MIN: '300',
     WORKSPACE: workspace, PIPLET_DB_PATH: ':memory:', ANKU_TOKEN: randomUUID() });
   const { server } = require('../server');
   try {
